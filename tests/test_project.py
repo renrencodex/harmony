@@ -15,6 +15,13 @@ def load(path):
 
 
 class ProjectTests(unittest.TestCase):
+    def test_license_and_attribution(self):
+        for package in (PROJECT, PROJECT / "entry"):
+            self.assertEqual(load(package / "oh-package.json5")["license"], "Apache-2.0")
+        notice = (PROJECT.parent / "NOTICE").read_text(encoding="utf-8")
+        self.assertIn("本项目由人人Codex平台开发。", notice)
+        self.assertIn("https://renrencodex.com", notice)
+
     def test_build_targets(self):
         profile = load(PROJECT / "build-profile.json5")
         product, = profile["app"]["products"]

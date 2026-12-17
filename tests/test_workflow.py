@@ -27,6 +27,14 @@ with zipfile.ZipFile(sys.argv[1], "w") as z:
     app["compileSdkType"] = "OpenHarmony" if Path("wrong-sdk").exists() else "HarmonyOS"
     z.writestr("module.json", json.dumps(dict(app=app, module=dict(name="entry", mainElement="EntryAbility"))))
     z.writestr("ets/modules.abc", "workflow fixture")
+    for name in ("LICENSE", "NOTICE"):
+        path = "resources/rawfile/" + name
+        if Path("omit-" + name).exists():
+            continue
+        if Path("stale-" + name).exists():
+            z.writestr(path, "outdated")
+        else:
+            z.write(Path("..") / name, path)
 PY
 """
 JAVA = """#!/usr/bin/env python3
@@ -68,6 +76,8 @@ class WorkflowTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.output = self.root / "output"
         shutil.copytree(ROOT / "scripts", self.root / "scripts")
+        for name in ("LICENSE", "NOTICE"):
+            shutil.copyfile(ROOT / name, self.root / name)
         app = self.root / "HelloHarmony/AppScope"
         app.mkdir(parents=True)
         shutil.copy(ROOT / "HelloHarmony/AppScope/app.json5", app)
@@ -132,6 +142,17 @@ class WorkflowTests(unittest.TestCase):
         result = self.invoke("build", ok=False)
         self.assertIn("OpenHarmony", result.stdout)
         self.assertFalse(list(self.output.glob("*.hap")))
+
+    def test_missing_or_stale_notices_cannot_be_published(self):
+        self.invoke("setup", "--offline")
+        for case, name in (("omit", "NOTICE"), ("stale", "LICENSE")):
+            with self.subTest(case=case, name=name):
+                marker = self.root / "HelloHarmony" / f"{case}-{name}"
+                marker.touch()
+                result = self.invoke("build", ok=False)
+                marker.unlink()
+                self.assertIn(f"resources/rawfile/{name}", result.stdout)
+                self.assertFalse(list(self.output.glob("*.hap")))
 
     def test_build_failure_does_not_publish_stale_outputs(self):
         self.invoke("setup", "--offline")

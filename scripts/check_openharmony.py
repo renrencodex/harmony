@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from verify_hap import PROJECT, verify_hap
+from verify_hap import NOTICES, PROJECT, verify_hap
 
 
 ROOT = PROJECT.parent
@@ -33,7 +33,9 @@ def build_environment():
 def compile_project(copy, env):
     """Build and verify an isolated project. The caller owns its temporary directory."""
     shutil.copytree(PROJECT, copy, ignore=shutil.ignore_patterns(
-        'build', '.hvigor', 'oh_modules', 'node_modules', 'local.properties', '.idea'))
+        'build', '.generated', '.hvigor', 'oh_modules', 'node_modules', 'local.properties', '.idea'))
+    for name in NOTICES:
+        shutil.copyfile(ROOT / name, copy.parent / name)
     profile = copy / 'build-profile.json5'
     config = json.loads(profile.read_text())
     config['app']['products'][0].update(runtimeOS='OpenHarmony',

@@ -1,6 +1,11 @@
 {
   "apiType": "stageMode",
   "targets": [
-    { "name": "default" }
+    {
+      "name": "default",
+      "resource": {
+        "directories": ["./src/main/resources", "./.generated/notices"]
+      }
+    }
   ]
 }

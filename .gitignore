@@ -2,6 +2,7 @@
 /packages/*
 !/packages/README.md
 /output/
+/HelloHarmony/entry/.generated/notices/
 /.signing/
 *.p12
 *.p7b

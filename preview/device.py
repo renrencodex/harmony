@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 from contextlib import suppress
-import io
 import json
 from pathlib import Path
 import sys
@@ -13,17 +12,18 @@ PROJECT = HERE.parent / 'HelloHarmony'
 sys.path.insert(0, str(HERE.parent / '.tools/preview/python'))
 
 from aiohttp import web, WSMsgType
-from PIL import Image
 
 if __package__:
     from .arkui import ArkUI, WIDTH, HEIGHT
+    from .frames import MAX_FPS, PROFILES, WEBP, Picture
 else:
     from arkui import ArkUI, WIDTH, HEIGHT
+    from frames import MAX_FPS, PROFILES, WEBP, Picture
 
 
 def source_stamp(project=PROJECT):
     """Only watch inputs. Hvigor outputs and caches must never trigger a rebuild."""
-    inputs = []
+    inputs = [project.parent / 'LICENSE', project.parent / 'NOTICE']
     for folder in ('AppScope', 'entry/src/main', 'hvigor'):
         inputs.extend((project / folder).rglob('*'))
     for folder in (project, project / 'entry'):
@@ -40,44 +40,48 @@ def source_stamp(project=PROJECT):
     return sorted(stamp)
 
 
-def png(jpeg):
-    with Image.open(io.BytesIO(jpeg)) as image:
-        result = io.BytesIO()
-        image.save(result, format='PNG', compress_level=2)
-        return result.getvalue()
-
-
 class Preview:
-    def __init__(self):
+    def __init__(self, quality='balanced'):
         self.arkui = ArkUI()
+        self.quality = quality
+        self.profile = PROFILES[quality]
         self.message = '正在准备预览…'
         self.error = ''
         self.frame = None
         self.version = 0
+        self.generation = 0
         self.clients = {}
         self.rebuild = asyncio.Event()
 
     def notify(self):
-        for event in self.clients.values():
+        for event, _ in self.clients.values():
             event.set()
 
     def status(self, message, error=''):
         self.message, self.error = message, error
         self.frame = None
+        self.generation += 1
         print(message, error, flush=True)
         self.notify()
 
     def update(self, frame):
+        if self.frame and self.frame.jpeg == frame:
+            return
         if not self.frame:
             self.message, self.error = 'ArkUI 已运行', ''
             print(self.message, flush=True)
-        self.frame = frame
+        self.frame = Picture(frame, self.profile)
         self.version += 1
         self.notify()
 
     def state(self):
+        codecs = {'jpeg' if codec == 'original' else codec for _, codec in self.clients.values()}
+        height = min(HEIGHT, self.profile.max_size)
         return dict(status=self.message, error=self.error, ready=self.frame is not None,
-                    width=WIDTH, height=HEIGHT, frame_version=self.version, transport='arkui')
+                    width=WIDTH, height=HEIGHT, frame_version=self.version, transport='arkui',
+                    quality=self.quality, max_fps=MAX_FPS, viewers=len(self.clients),
+                    stream_width=round(WIDTH * height / HEIGHT), stream_height=height,
+                    codec='+'.join(sorted(codecs)) or ('webp' if WEBP else 'jpeg'))
 
     async def run(self):
         try:
@@ -152,27 +156,50 @@ class Preview:
     async def http_frame(self, request):
         if not self.frame:
             raise web.HTTPServiceUnavailable(reason='Screen not ready')
-        return web.Response(body=await asyncio.to_thread(png, self.frame), content_type='image/png')
+        return web.Response(body=await self.frame.encode('png'), content_type='image/png')
 
     async def stream(self, request):
-        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=2048)
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=2048, compress=False)
         await ws.prepare(request)
-        changed = self.clients[ws] = asyncio.Event()
+        codec = 'original'
+        if request.path == '/api/video':
+            codec = 'webp' if WEBP and request.query.get('image') == 'webp' else 'jpeg'
+        changed = asyncio.Event()
+        self.clients[ws] = (changed, codec)
         changed.set()
         waiting = False
 
         async def send():
             nonlocal waiting
             last = -1
+            loop = asyncio.get_running_loop()
+            next_encode = next_send = 0
             while not ws.closed:
                 await changed.wait()
                 changed.clear()
                 if self.frame is None:
+                    waiting = False
                     await ws.send_json(self.state())
                 elif not waiting and last != self.version:
-                    # Keep only the latest frame while the browser paints the previous one.
-                    waiting, last = True, self.version
-                    await ws.send_bytes(self.frame)
+                    # Coalesce bursts before encoding, always retaining the final frame.
+                    if next_encode > loop.time():
+                        await asyncio.sleep(next_encode - loop.time())
+                    if self.frame is None:
+                        continue
+                    generation, last = self.generation, self.version
+                    next_encode = loop.time() + 1 / MAX_FPS
+                    try:
+                        data = await self.frame.encode(codec)
+                    except (OSError, ValueError):
+                        await ws.close(code=1011, message=b'Frame encoding failed')
+                        return
+                    if next_send > loop.time():
+                        await asyncio.sleep(next_send - loop.time())
+                    if generation != self.generation:
+                        continue  # A rebuild invalidated this frame during encoding.
+                    waiting = True
+                    next_send = loop.time() + 1 / MAX_FPS
+                    await ws.send_bytes(data)
 
         sender = asyncio.create_task(send())
         try:
@@ -180,8 +207,9 @@ class Preview:
                 if msg.type != WSMsgType.TEXT:
                     break
                 if msg.data == 'ack':
-                    waiting = False
-                    changed.set()
+                    if waiting:
+                        waiting = False
+                        changed.set()
                 elif msg.data == 'rebuild':
                     if self.frame or self.error:
                         self.rebuild.set()
@@ -197,21 +225,21 @@ class Preview:
         return ws
 
 
+LOOPBACK = ('127.0.0.1', 'localhost', '::1')
+
+
 @web.middleware
 async def local_only(request, handler):
-    host = request.headers.get('Host', '')
-    origin = request.headers.get('Origin')
-    if (request.url.host not in ('127.0.0.1', 'localhost', '::1')
-            or (origin and origin not in (f'http://{host}', f'https://{host}'))):
-        raise web.HTTPForbidden()
+    # The TCP peer must be local, but a private port forward may use its own hostname.
+    if request.remote not in LOOPBACK:
+        raise web.HTTPForbidden(text='Preview requires a local connection')
     response = await handler(request)
     response.headers['Cache-Control'] = 'no-store'
     return response
 
 
 async def page(request):
-    return web.Response(text=(HERE / 'device.html').read_text(), content_type='text/html',
-                        headers={'X-Frame-Options': 'DENY'})
+    return web.Response(text=(HERE / 'device.html').read_text(), content_type='text/html')
 
 
 def create_app(preview, watch=True):
@@ -220,7 +248,7 @@ def create_app(preview, watch=True):
                     web.get('/api/status', preview.http_status),
                     web.get('/api/frame', preview.http_frame),
                     web.post('/api/tap', preview.http_tap),
-                    web.get('/api/stream', preview.stream)])
+                    web.get('/api/stream', preview.stream), web.get('/api/video', preview.stream)])
     if watch:
         app.cleanup_ctx.append(preview.lifecycle)
     app.on_shutdown.append(preview.shutdown)
@@ -229,7 +257,8 @@ def create_app(preview, watch=True):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='在本机浏览器预览 HelloHarmony')
-    parser.add_argument('--host', default='127.0.0.1', choices=('127.0.0.1', 'localhost', '::1'))
+    parser.add_argument('--host', default='127.0.0.1', choices=LOOPBACK)
     parser.add_argument('--port', default=8767, type=int)
+    parser.add_argument('--quality', choices=PROFILES, default='balanced', help='浏览器预览画质')
     args = parser.parse_args()
-    web.run_app(create_app(Preview()), host=args.host, port=args.port, shutdown_timeout=3)
+    web.run_app(create_app(Preview(args.quality)), host=args.host, port=args.port, shutdown_timeout=3)

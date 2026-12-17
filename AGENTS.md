@@ -21,12 +21,13 @@
 
 OpenHarmony 检查仅在临时副本中切换到 `default` 设备，适用于当前无第三方依赖的工程。不要将该配置写回主工程，或把验证包作为华为手机包签名、安装。保留 `scripts/verify_hap.py` 对 SDK 类型、应用身份、入口和字节码的检查。
 
-浏览器通过 WebSocket 显示 OpenHarmony ArkUI Previewer 的画面。页面逻辑保留在 ArkTS 中，预览器的 Linux 兼容处理只作用于临时副本。服务监听回环地址，多个浏览器共享状态。预览结果仅覆盖页面渲染和点按。
+浏览器通过 WebSocket 显示 OpenHarmony ArkUI Previewer 的画面。页面逻辑保留在 ArkTS 中，预览器的 Linux 兼容处理只作用于临时副本。服务仅监听回环地址，支持私有端口转发。预览页面和接口不限制访问域名，不要求代理保留原始主机名。网页使用 `/api/video?image=webp`，旧版 `/api/stream` 保留原始 JPEG。修改画质时只缩放传输图片，按原生尺寸映射点按。多个浏览器共享状态。预览结果仅覆盖页面渲染和点按。
 
 交付时分别说明测试、实际编译、签名和真机运行的结果。缺少 SDK、证书或设备时说明具体受阻步骤。真机验收覆盖冷启动显示问候语和 0、点击十次显示 10、重置和重新启动后归零，以及小屏滚动可达性。
 
 ## 工具、产物与签名
 
+- 项目采用 Apache-2.0。以仓库根目录的 `LICENSE` 和 `NOTICE` 为准，保留人人Codex平台署名。Hvigor 自动生成 HAP 中的 `resources/rawfile/LICENSE` 和 `resources/rawfile/NOTICE`，由 `scripts/verify_hap.py` 核对内容。源码归档须包含两份原文件。
 - 工具链安装在 `.tools/`，使用 JDK 21。按需运行 `bash scripts/setup.sh` 或 `bash scripts/setup.sh --offline`。保留安装包的 SHA-256 校验，避免更改系统级 Java 和 Node.js 配置。
 - 修改源文件后通过脚本重新生成产物。不要手改构建目录、缓存或 HAP。仅在需要清理时执行 `bash scripts/clean.sh`，该命令会删除两种平台的构建包和日志。
 - 仅在任务需要且材料齐备时使用 `bash scripts/build.sh --sign`。将签名材料保存在 `.signing/` 或 `HARMONY_SIGN_DIR` 指定的受保护目录，勿将凭据写入代码、日志、回复或源码归档。

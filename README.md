@@ -1,5 +1,7 @@
 # Hello HarmonyOS
 
+本项目由[人人Codex平台](https://renrencodex.com)开发，采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）。分发时请保留[项目署名](NOTICE)。
+
 在 Ubuntu Server 上用 Bash 构建的鸿蒙手机示例。应用使用 ArkTS、ArkUI 和 Stage 模型。启动后显示 “Hello World!” 和 “你好，鸿蒙！”，点击按钮累加，重置或重新创建页面后归零。无需联网权限或后端服务。
 
 | 设置 | 值 |
@@ -41,15 +43,19 @@ curl -fsS http://127.0.0.1:8767/api/status
 python3 preview/device.py
 ```
 
-在**本地电脑**另开一个终端，将下方的 `用户名@服务器地址` 替换为 SSH 登录地址。保持连接，然后在本地浏览器打开 [http://127.0.0.1:8767/](http://127.0.0.1:8767/)。
+如果使用开发平台的**私有端口转发**，将服务器的 `127.0.0.1:8767` 转发到浏览器，在新标签页打开平台提供的网址。升级预览服务后刷新旧标签页。保持端口私有，服务本身没有账号认证。
+
+如果可以通过 SSH 登录，在**本地电脑**另开一个终端，将下方的 `用户名@服务器地址` 替换为实际登录地址。保持连接，然后在本地浏览器打开 [http://127.0.0.1:8767/](http://127.0.0.1:8767/)。
 
 ```bash
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8767:127.0.0.1:8767 用户名@服务器地址
 ```
 
 - 看到手机画面后可点击“点击我”和“重置”。多个浏览器共享同一页面和计数。只需转发 8767 端口，Android 预览仍可使用 8766。可用 `--port` 修改服务端口，并同步调整转发目标。
-- 保存 `HelloHarmony/entry/src/main/` 下的 ArkTS、资源或 `AppScope/` 和构建配置后，服务会重新编译并加载首页，计数归零。也可点预览下方的刷新按钮。首次启动和重建通常需要十几秒。编译失败时页面会显示错误，修正后保存即可重试。
+- 修改 ArkTS、资源、`AppScope/`、构建配置或仓库根目录的 `LICENSE`、`NOTICE` 后，服务会重新编译并加载首页，计数归零。也可点预览下方的刷新按钮。首次启动和重建通常需要十几秒。编译失败时页面会显示错误，修正后保存即可重试。
 - 服务使用 OpenHarmony SDK 的 ArkUI Previewer、Xvfb 和 Mesa 软件渲染。它显示页面清单首项的原生画面，分辨率为 780 × 1688，支持点按。验证范围限于页面展示和交互，完整系统、应用生命周期、签名与真机行为仍需另行验证。
+- 网页优先接收 WebP，解码失败时改用 JPEG，每秒最多接收 15 帧。切到后台后自动断开画面连接，回到前台时获取最新画面。画质设置只影响网页传输，截图和点按使用原始分辨率。
+- 默认画质 `balanced` 为 370 × 800。启动时使用 `python3 preview/device.py --quality low` 可降至 296 × 640，`--quality high` 可提高到 555 × 1200。切换配置前先停止原服务。
 - 预览复用独立构建的临时副本，校验 HAP 后用 es2abc 生成适配 Linux 预览器的页面记录。主工程、已安装的 SDK 和 `output/openharmony/` 均保持不变。SDK 26.0.0.38 的 Linux 版本依赖特定库名、EventRunner 符号和资源路径，适配逻辑见 [preview/build.py](preview/build.py)。预览启动时会在临时目录中创建动态库别名，并用 patchelf 隔离两个渲染库副本中冲突的符号。
 
 ### 在其他 Ubuntu 服务器上部署预览
@@ -68,13 +74,19 @@ python3 preview/device.py
 
 ### 从命令行检查预览
 
-`GET /api/status` 返回 `ready`、`error`、画面尺寸、`frame_version` 和 `transport`。等待 `ready` 为 `true` 且 `transport` 为 `arkui` 后可执行以下命令。预览未就绪时截图和点按会返回 503。网页通过 `/api/stream` 收取 WebSocket 图像并回传点按坐标。
+`GET /api/status` 返回 `ready`、`error`、`frame_version` 和 `transport`。`width`、`height` 表示原始尺寸，`stream_width`、`stream_height` 表示网页传输尺寸。可通过 `quality`、`codec`、`max_fps` 和 `viewers` 检查画质、格式、帧率上限和连接数。等待 `ready` 为 `true` 且 `transport` 为 `arkui` 后可执行以下命令。预览未就绪时截图和点按会返回 503。
 
 ```bash
 curl -fsS http://127.0.0.1:8767/api/frame -o /tmp/hello-harmony.png
 # 用相对于画面左上角的 0 到 1 坐标点击当前首页的“点击我”
 curl -fsS -H 'Content-Type: application/json' -d '{"x":0.5,"y":0.66}' http://127.0.0.1:8767/api/tap
 ```
+
+网页通过相同端口的 `/api/video?image=webp` 接收画面并发送点按，`/api/video` 使用 JPEG。旧版 `/api/stream` 仍发送原始 JPEG。每帧绘制完成后客户端发送 `ack`，网络较慢时只保留最新画面。
+
+预览服务仅监听回环地址，页面、HTTP 接口和 WebSocket 均不按域名或请求来源过滤。代理可以改写 `Host`，无需设置 `X-Forwarded-Host`。请使用私有转发或带身份验证的代理，能连接到服务的客户端可以查看和操作同一预览。
+
+若页面持续重连，先在服务器上检查 `/api/status`，再确认代理支持 WebSocket。使用带路径前缀的网址时，代理需将该前缀下的页面和 `api/` 一起转发，转给本机服务时去掉前缀。
 
 ## OpenHarmony 编译检查
 
@@ -146,3 +158,13 @@ hdc shell aa start -a EntryAbility -b com.example.helloharmony
 页面源码在 [Index.ets](HelloHarmony/entry/src/main/ets/pages/Index.ets)。配置采用 JSON 兼容的 JSON5，脚本直接读取 `AppScope/app.json5` 的包名和版本。若更换应用身份，请同步更新开发者中心和签名材料。
 
 参考[华为 Linux 命令行构建](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/ide-command-line-building-app/)、[26.0.0 工具版本](https://developer.huawei.com/consumer/cn/doc/harmonyos-releases/deveco-studio-new-features-2600/)和 [HDC 命令说明](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/hdc/)。
+
+## 许可证与分发署名
+
+分发源码、HAP 或衍生作品时，请按 [Apache License 2.0 第 4 条](https://www.apache.org/licenses/LICENSE-2.0.html#redistribution)提供[许可证副本](LICENSE)，并保留 [NOTICE](NOTICE) 中与所分发内容相关的署名。
+
+> 本项目由[人人Codex平台](https://renrencodex.com)开发。
+
+分发衍生作品时，请在修改过的文件中显著标明已修改。分发衍生作品的源码时，还须保留适用的版权、专利、商标和署名声明。第三方组件适用各自的许可证。
+
+复制工程时，请将仓库根目录的 `LICENSE` 和 `NOTICE` 与 `HelloHarmony/` 目录放在同一级。Hvigor 会把两份文件打包到 HAP 的 `resources/rawfile/` 目录。构建脚本会逐字节核对这两份文件，发现缺失、重复或内容不一致时终止构建。

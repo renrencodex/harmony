@@ -58,6 +58,17 @@ def unpack_frame(packet):
     return packet[40:]
 
 
+async def connect_images(client, url):
+    # The SDK can announce the image port just before it starts accepting connections.
+    for attempt in range(7):
+        try:
+            return await client.ws_connect(url, protocols=['ws'], max_msg_size=8 << 20)
+        except aiohttp.ClientConnectorError as exc:
+            if attempt == 6 or not isinstance(exc.os_error, ConnectionRefusedError):
+                raise
+            await asyncio.sleep(min(0.05 * 2**attempt, 0.5))
+
+
 async def check_logs(stream):
     # Stop immediately on engine failure. Some SDK versions repeat a crash indefinitely.
     tail = b''
@@ -112,7 +123,7 @@ class ArkUI:
             try:
                 async with aiohttp.ClientSession() as client:
                     url = f'http://127.0.0.1:{port}/{token}'
-                    async with client.ws_connect(url, protocols=['ws'], max_msg_size=8 << 20) as ws:
+                    async with await connect_images(client, url) as ws:
                         on_frame(unpack_frame(await ws.receive_bytes(timeout=25)))
                         async for msg in ws:
                             if msg.type == aiohttp.WSMsgType.BINARY:

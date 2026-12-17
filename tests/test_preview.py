@@ -4,13 +4,14 @@ import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from preview.build import preview_records
 
 try:
     from preview import device
-    from preview.arkui import unpack_frame
+    from preview.arkui import connect_images, unpack_frame
+    from aiohttp import ClientConnectorError
     from aiohttp.test_utils import TestClient, TestServer
     from PIL import Image
 except ModuleNotFoundError as exc:
@@ -57,24 +58,91 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post('/api/tap', data='{}')).status, 415)
         self.assertEqual(self.preview.arkui.tap.await_count, 1)
 
-    async def test_local_access_only(self):
-        page = await self.client.get('/')
-        self.assertIn('api/stream', await page.text())
-        self.assertEqual(page.headers['Cache-Control'], 'no-store')
-        for headers in ({'Origin': 'https://example.org'}, {'Host': 'example.org'}):
-            for path in ('/api/stream', '/api/frame'):
-                self.assertEqual((await self.client.get(path, headers=headers)).status, 403)
+    async def test_forwarded_pages_and_apis_ignore_domain_headers(self):
+        data = io.BytesIO()
+        Image.new('RGB', (16, 32)).save(data, 'JPEG')
+        self.preview.update(data.getvalue())
+        for headers in ({'Host': 'preview.test:9898'},
+                        {'Host': '127.0.0.1:8767', 'Origin': 'https://preview.test'},
+                        {'Host': 'backend.test', 'Origin': 'https://mobile.test',
+                         'X-Forwarded-Host': 'proxy.test, edge.test'},
+                        {'Origin': 'null'}):
+            with self.subTest(headers=headers):
+                for path in ('/', '/device.html'):
+                    page = await self.client.get(path, headers=headers)
+                    self.assertEqual(page.status, 200)
+                    self.assertIn('api/video', await page.text())
+                    self.assertEqual(page.headers['Cache-Control'], 'no-store')
+                    self.assertNotIn('X-Frame-Options', page.headers)
+                for path in ('/api/status', '/api/frame'):
+                    self.assertEqual((await self.client.get(path, headers=headers)).status, 200)
+                tap = await self.client.post('/api/tap', headers=headers, json={'x': 0.5, 'y': 1})
+                self.assertEqual(tap.status, 204)
+
+    async def test_websocket_accepts_different_or_missing_origin(self):
+        for headers in ({'Host': 'preview.test:9898'},
+                        {'Host': '127.0.0.1:8767', 'Origin': 'https://preview.test'},
+                        {'Host': 'backend.test', 'Origin': 'https://mobile.test',
+                         'X-Forwarded-Host': 'proxy.test'},
+                        {'Origin': 'null'}):
+            for path in ('/api/stream', '/api/video?image=webp'):
+                with self.subTest(headers=headers, path=path):
+                    async with self.client.ws_connect(path, headers=headers) as ws:
+                        self.assertFalse((await ws.receive_json(timeout=2))['ready'])
+
+    async def test_browser_profiles_and_native_taps(self):
+        data = io.BytesIO()
+        Image.new('RGB', (780, 1688), '#235abc').save(data, 'JPEG')
+        original = data.getvalue()
+        for name, size in [('low', (296, 640)), ('balanced', (370, 800)), ('high', (555, 1200))]:
+            preview = device.Preview(name)
+            preview.update(original)
+            preview.update(original)
+            self.assertEqual(preview.version, 1)
+            async with TestClient(TestServer(device.create_app(preview, watch=False))) as client:
+                async with client.ws_connect('/api/video?image=webp') as ws:
+                    frame = await ws.receive_bytes(timeout=2)
+                    with Image.open(io.BytesIO(frame)) as image:
+                        self.assertEqual(image.format, 'WEBP' if device.WEBP else 'JPEG')
+                        self.assertEqual(image.size, size)
+                    status = await (await client.get('/api/status')).json()
+                    self.assertEqual((status['stream_width'], status['stream_height']), size)
+                    self.assertEqual((status['quality'], status['max_fps']), (name, 15))
+                    self.assertEqual((status['width'], status['height']), (780, 1688))
+                    preview.arkui.tap = AsyncMock()
+                    await ws.send_json({'x': 0.5, 'y': 1})
+                    await ws.send_str('rebuild')
+                    await asyncio.wait_for(preview.rebuild.wait(), 2)
+                    preview.arkui.tap.assert_awaited_once_with(390, 1687)
+                async with client.ws_connect('/api/stream') as legacy:
+                    self.assertEqual(await legacy.receive_bytes(timeout=2), original)
+
+    async def test_jpeg_fallback_and_encoding_shared(self):
+        data = io.BytesIO()
+        Image.new('RGB', (780, 1688)).save(data, 'JPEG')
+        self.preview.update(data.getvalue())
+        picture = self.preview.frame
+        with patch.object(device, 'WEBP', False), patch.object(picture, '_encode',
+                                                              wraps=picture._encode) as encode:
+            async with self.client.ws_connect('/api/video?image=webp') as a, \
+                    self.client.ws_connect('/api/video') as b:
+                first, second = await asyncio.gather(a.receive_bytes(timeout=2), b.receive_bytes(timeout=2))
+                self.assertEqual(first, second)
+                self.assertTrue(first.startswith(b'\xff\xd8'))
+                encode.assert_called_once_with('jpeg')
 
     async def test_stream_acks_and_rebuild(self):
         async with self.client.ws_connect('/api/stream') as ws:
             self.assertFalse((await ws.receive_json(timeout=2))['ready'])
             self.preview.update(b'one')
             self.assertEqual(await ws.receive_bytes(timeout=2), b'one')
+            start = asyncio.get_running_loop().time()
             self.preview.update(b'two')
             await asyncio.sleep(0)
             self.preview.update(b'three')
             await ws.send_str('ack')
             self.assertEqual(await ws.receive_bytes(timeout=2), b'three')
+            self.assertGreaterEqual(asyncio.get_running_loop().time() - start, 1 / device.MAX_FPS - 0.01)
             await ws.send_json({'x': 1, 'y': 0})
             await ws.send_str('rebuild')
             await asyncio.wait_for(self.preview.rebuild.wait(), 2)
@@ -91,9 +159,20 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 unpack_frame(bad)
 
+    async def test_sdk_port_startup_race(self):
+        client = AsyncMock()
+        refused = ClientConnectorError(None, ConnectionRefusedError(111, 'not listening'))
+        client.ws_connect.side_effect = [refused, 'connected']
+        self.assertEqual(await connect_images(client, 'http://127.0.0.1'), 'connected')
+        self.assertEqual(client.ws_connect.await_count, 2)
+        client.ws_connect.side_effect = ClientConnectorError(None, OSError(13, 'permission denied'))
+        with self.assertRaises(ClientConnectorError):
+            await connect_images(client, 'http://127.0.0.1')
+        self.assertEqual(client.ws_connect.await_count, 3)
+
     def test_watch_inputs(self):
         with TemporaryDirectory() as d:
-            root = Path(d)
+            root = Path(d) / 'HelloHarmony'
             page = root / 'entry/src/main/ets/pages/Index.ets'
             page.parent.mkdir(parents=True)
             page.write_text('one')
@@ -105,3 +184,8 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(device.source_stamp(root), before)
             page.unlink()
             self.assertEqual(device.source_stamp(root), [])
+            for name in ('LICENSE', 'NOTICE'):
+                path = root.parent / name
+                path.write_text('updated')
+                self.assertEqual([item[0] for item in device.source_stamp(root)], [str(path)])
+                path.unlink()
