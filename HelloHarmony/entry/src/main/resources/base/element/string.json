@@ -1,0 +1,11 @@
+{
+  "string": [
+    { "name": "description", "value": "我的第一个 HarmonyOS 应用" },
+    { "name": "title", "value": "Hello World!" },
+    { "name": "greeting", "value": "你好，鸿蒙！" },
+    { "name": "count_label", "value": "点击次数" },
+    { "name": "increment", "value": "点击我" },
+    { "name": "reset", "value": "重置" },
+    { "name": "version", "value": "Version 1.0.0" }
+  ]
+}

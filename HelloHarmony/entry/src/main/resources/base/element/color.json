@@ -1,0 +1,8 @@
+{
+  "color": [
+    { "name": "background", "value": "#F1F6FF" },
+    { "name": "primary", "value": "#1855CF" },
+    { "name": "ink", "value": "#102348" },
+    { "name": "secondary", "value": "#536583" }
+  ]
+}

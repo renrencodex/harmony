@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hello HarmonyOS · ArkUI 预览</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center;
+      background: radial-gradient(ellipse at 50% 25%, #fff, #edf1f7); color: #172743;
+      font: 14px/1.5 system-ui, sans-serif; }
+    main { width: min(394px, calc(100vw - 28px), calc((100dvh - 104px)*390/844 + 18px));
+      min-width: min(245px, 96vw); margin: 20px 0; }
+    .phone { padding: 8px; border: 1px solid #323947; border-radius: 44px; background: #111621;
+      box-shadow: inset 0 0 0 2px #57606e, inset 0 0 0 4px #0d1016,
+        0 23px 46px -16px #13244250, 0 4px 10px #23345426; }
+    .display { aspect-ratio: 390 / 844; border-radius: 35px; overflow: hidden; background: #f1f6ff;
+      display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; position: relative; }
+    canvas { display: block; width: 100%; height: auto; cursor: pointer; touch-action: manipulation; }
+    [hidden] { display: none!important; }
+    #message { padding: 24px; text-align: center; overflow-wrap: anywhere; max-height: 100%; overflow: auto; }
+    #message::before { content: ''; display: block; width: 26px; height: 26px; margin: 0 auto 18px;
+      border: 3px solid #ceddf7; border-top-color: #1855cf; border-radius: 50%; animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #message.failed::before { display: none; }
+    #error { font: 12px/1.6 monospace; text-align: left; max-height: 40vh; overflow: auto; white-space: pre-wrap; }
+    #toast { position: absolute; bottom: 7%; left: 8%; right: 8%; padding: 10px; color: white;
+      background: #102348eb; text-align: center; border-radius: 12px; }
+    footer { display: flex; align-items: center; justify-content: center; gap: 9px;
+      margin: 16px auto 0; font-size: 13px; color: #53627b; }
+    #light { width: 8px; height: 8px; border-radius: 50%; background: #ce872b; }
+    #light.ready { background: #159870; }
+    #light.failed { background: #c54040; }
+    button { display: grid; place-items: center; width: 32px; height: 32px; border: 1px solid #d4dbe6;
+      color: #314461; background: #ffffffbf; border-radius: 50%; margin-left: 6px; cursor: pointer; }
+    button:hover { color: #1855cf; background: #fff; }
+    button:disabled { opacity: .55; cursor: wait; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="phone">
+      <div class="display">
+        <canvas id="screen" aria-label="ArkUI 原生页面，可点击操作" hidden></canvas>
+        <div id="message" role="status"><strong>正在连接预览服务…</strong><pre id="error" hidden></pre></div>
+        <div id="toast" role="alert" hidden></div>
+      </div>
+    </div>
+    <footer>
+      <span id="light"></span><span id="label">ArkUI 预览</span>
+      <button title="重新构建并预览" aria-label="重新构建并预览" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+      </button>
+    </footer>
+  </main>
+  <script>
+    const $ = selector => document.querySelector(selector);
+    const screen = $('#screen'), message = $('#message'), toast = $('#toast'), reload = $('button');
+    const ctx = screen.getContext('2d', {alpha:false});
+    let socket, delay = 300, timer, sequence = 0;
+    function status(text, error = '') {
+      ++sequence;
+      screen.hidden = true;
+      message.hidden = false;
+      $('#message strong').textContent = text;
+      $('#error').hidden = !error;
+      $('#error').textContent = error;
+      $('#light').className = message.className = error ? 'failed' : '';
+      $('#label').textContent = error ? '预览失败' : 'ArkUI 预览';
+      reload.disabled = !error;
+    }
+    function connect() {
+      const url = new URL('api/stream', location.href);
+      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = socket = new WebSocket(url);
+      ws.onmessage = async ({data}) => {
+        if (ws !== socket) return;
+        delay = 300;
+        if (typeof data === 'string') {
+          const update = JSON.parse(data);
+          if (update.status) status(update.status, update.error);
+          else if (update.error) {
+            toast.textContent = update.error;
+            toast.hidden = false;
+            clearTimeout(timer);
+            timer = setTimeout(() => toast.hidden = true, 2200);
+          }
+          return;
+        }
+        const version = ++sequence;
+        let image;
+        try {
+          image = await createImageBitmap(data);
+          if (ws !== socket || version !== sequence) return;
+          if (screen.width !== image.width || screen.height !== image.height) {
+            screen.width = image.width;
+            screen.height = image.height;
+          }
+          ctx.drawImage(image, 0, 0);
+          message.hidden = true;
+          screen.hidden = reload.disabled = false;
+          $('#light').className = 'ready';
+          $('#label').textContent = 'ArkUI 预览 · ' + screen.width + ' × ' + screen.height;
+        } catch { ws.close(); }
+        finally {
+          image?.close();
+          if (ws.readyState === WebSocket.OPEN) ws.send('ack');
+        }
+      };
+      ws.onclose = () => {
+        socket = null;
+        status('正在重新连接预览服务…');
+        setTimeout(connect, delay);
+        delay = Math.min(4000, delay * 2);
+      };
+    }
+    screen.addEventListener('click', event => {
+      if (socket?.readyState !== WebSocket.OPEN) return;
+      const rect = screen.getBoundingClientRect();
+      socket.send(JSON.stringify({x: (event.clientX - rect.left) / rect.width,
+                                  y: (event.clientY - rect.top) / rect.height}));
+    });
+    reload.onclick = () => {
+      if (socket?.readyState === WebSocket.OPEN) socket.send('rebuild');
+    };
+    connect();
+  </script>
+</body>
+</html>
